@@ -71,13 +71,15 @@ final class AppModel: ObservableObject {
     @AppStorage("language") var language = "ja"
 
     // 文字起こし (1本ずつ順番に処理する)
-    @Published var transcribing: URL?
-    @Published var transcriptionProgress: Double = 0
-    @Published var transcriptionQueue: [URL] = []
-    @Published var lastTranscript: URL?
-    @Published var transcriptionError: String?
+    // (変わるたびにメニューバーと Dock の表示も更新する)
+    @Published var transcribing: URL? { didSet { updateTranscriptionIndicators() } }
+    @Published var transcriptionProgress: Double = 0 { didSet { updateTranscriptionIndicators() } }
+    @Published var transcriptionQueue: [URL] = [] { didSet { updateTranscriptionIndicators() } }
+    @Published var lastTranscript: URL? { didSet { updateTranscriptionIndicators() } }
+    @Published var transcriptionError: String? { didSet { updateTranscriptionIndicators() } }
     /// 文字起こし用のモデルをダウンロード中 (初回のみ)
-    @Published var downloadingModel = false
+    @Published var downloadingModel = false { didSet { updateTranscriptionIndicators() } }
+    private let transcriptionStatusItem = TranscriptionStatusItem()
     private var transcriptionTask: Task<Void, Never>?
 
     let saveFolder = FileManager.default.homeDirectoryForCurrentUser
@@ -99,6 +101,57 @@ final class AppModel: ObservableObject {
             self.setMuted(!self.muteAudio)
         }
         statusItem.onOpenFolder = { [weak self] in self?.openSaveFolder() }
+        transcriptionStatusItem.onCancel = { [weak self] in self?.cancelTranscription() }
+        transcriptionStatusItem.onDismiss = { [weak self] in
+            self?.lastTranscript = nil
+            self?.transcriptionError = nil
+        }
+        // Rokuga を前面に出したら、Dock の「✓」は見たものとして消す (メニューバーの表示は開くか閉じるまで残す)
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.unseenTranscript = false
+                self.updateDockBadge()
+            }
+        }
+    }
+
+    /// 文字起こしの状態を、メニューバー (TranscriptionStatusItem) と Dock アイコンのバッジに出す
+    private func updateTranscriptionIndicators() {
+        if let video = transcribing {
+            let progress = transcriptionProgress
+            transcriptionStatusItem.set(.working(progress: progress, file: video.lastPathComponent,
+                                                 downloading: downloadingModel, waiting: transcriptionQueue.count))
+        } else if let error = transcriptionError {
+            transcriptionStatusItem.set(.failed(error.components(separatedBy: "\n").first ?? error))
+        } else if let text = lastTranscript {
+            transcriptionStatusItem.set(.done(text))
+        } else {
+            transcriptionStatusItem.set(.hidden)
+        }
+        updateDockBadge()
+    }
+
+    /// 完了の「✓」を、Rokuga を前面に出して見るまで残すための印
+    private var unseenTranscript = false
+
+    /// Dock アイコンのバッジ。録画中は「録画中」、それ以外は文字起こしの状態
+    private func updateDockBadge() {
+        guard let app = NSApp else { return }
+        let label: String?
+        if isRecording {
+            label = "録画中"
+        } else if transcribing != nil {
+            label = "\(Int(transcriptionProgress * 100))%"
+        } else if transcriptionError != nil {
+            label = "!"
+        } else if lastTranscript != nil, unseenTranscript {
+            label = "✓"
+        } else {
+            label = nil
+        }
+        if app.dockTile.badgeLabel != label { app.dockTile.badgeLabel = label }
     }
 
     func refreshWindows() {
@@ -213,6 +266,10 @@ final class AppModel: ObservableObject {
                 }
                 statusItem.show(canToggleMute: recordingAppAudio)
                 tick()
+                updateDockBadge()
+                // 録画が始まったことを音と通知で知らせる (通知は録画するウィンドウの外に出るので映像には入らない)
+                NSSound(named: "Tink")?.play()
+                notify(title: "録画を開始しました", body: recordingTitle, file: nil)
             } catch {
                 state = .idle
                 errorMessage = "録画を開始できませんでした。\n\(error.localizedDescription)"
@@ -228,8 +285,12 @@ final class AppModel: ObservableObject {
         state = .stopping
         Task {
             do {
+                let duration = elapsed
                 try await recorder.stop()
                 lastSaved = recorder.outputURL
+                NSSound(named: "Glass")?.play()
+                notify(title: "録画を保存しました(\(formatDuration(duration)))", body: recorder.outputURL.lastPathComponent,
+                       file: recorder.outputURL, reveal: true)
                 if autoTranscribe { transcribe([recorder.outputURL]) }
             } catch {
                 errorMessage = error.localizedDescription
@@ -249,6 +310,8 @@ final class AppModel: ObservableObject {
         guard let recorder, state != .stopping else { return }
         lastSaved = FileManager.default.fileExists(atPath: recorder.outputURL.path) ? recorder.outputURL : nil
         errorMessage = error.localizedDescription + (lastSaved != nil ? "ここまでの録画は保存されています。" : "")
+        NSSound(named: "Basso")?.play()
+        notify(title: "録画が終了しました", body: errorMessage ?? "", file: lastSaved, reveal: true)
         if autoTranscribe, let lastSaved { transcribe([lastSaved]) }
         finishSession()
         refreshWindows()
@@ -267,6 +330,7 @@ final class AppModel: ObservableObject {
         micLevel = nil
         warning = nil
         statusItem.hide()
+        updateDockBadge()
     }
 
     private func tick() {
@@ -384,7 +448,11 @@ final class AppModel: ObservableObject {
                 let text = try await Transcriber.transcribe(video: video, language: language) { progress in
                     Task { @MainActor in self.transcriptionProgress = progress }
                 }
+                unseenTranscript = !NSApp.isActive
                 lastTranscript = text
+                // 通知を切っていても気づけるよう、音と Dock アイコンのバウンドでも知らせる
+                NSSound(named: "Glass")?.play()
+                NSApp.requestUserAttention(.informationalRequest)
                 notify(title: "文字起こしが完了しました", body: text.lastPathComponent, file: text)
             } catch is CancellationError {
             } catch {
@@ -408,14 +476,15 @@ final class AppModel: ObservableObject {
     }
 
     /// 完了通知。クリックするとできたファイルを開く (AppDelegate で処理)
-    private func notify(title: String, body: String, file: URL?) {
+    /// - Parameter reveal: true ならクリックで Finder に表示 (動画用)、false ならファイルを開く
+    private func notify(title: String, body: String, file: URL?, reveal: Bool = false) {
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
-            if let file { content.userInfo = ["file": file.path] }
+            if let file { content.userInfo = ["file": file.path, "reveal": reveal] }
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }
@@ -499,4 +568,125 @@ func formatDuration(_ seconds: TimeInterval) -> String {
     let total = Int(seconds)
     let h = total / 3600, m = total / 60 % 60, s = total % 60
     return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+}
+
+/// 文字起こしの状態をメニューバーに出す。通知を切っていても、ウィンドウを閉じていても分かるようにする
+/// - 処理中: 「文字起こし 42%」
+/// - 完了: 緑の「✓ 文字起こし完了」(開くか閉じるまで残る)
+/// - 失敗: 「⚠ 文字起こし失敗」
+@MainActor
+final class TranscriptionStatusItem: NSObject {
+    enum State: Equatable {
+        case hidden
+        case working(progress: Double, file: String, downloading: Bool, waiting: Int)
+        case done(URL)
+        case failed(String)
+    }
+
+    var onCancel: (() -> Void)?
+    var onDismiss: (() -> Void)?
+    private var item: NSStatusItem?
+    private var state: State = .hidden
+
+    func set(_ newState: State) {
+        guard newState != state else { return }
+        let kindChanged: Bool
+        switch (state, newState) {
+        case (.working, .working): kindChanged = false
+        default: kindChanged = true
+        }
+        state = newState
+        if case .hidden = newState {
+            if let item { NSStatusBar.system.removeStatusItem(item) }
+            item = nil
+            return
+        }
+        if item == nil { item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength) }
+        updateTitle()
+        if kindChanged { item?.menu = makeMenu() } else { updateWorkingMenu() }
+    }
+
+    private func updateTitle() {
+        guard let button = item?.button else { return }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        switch state {
+        case .hidden:
+            break
+        case .working(let progress, _, let downloading, _):
+            button.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "文字起こし中")
+            button.imagePosition = .imageLeading
+            button.attributedTitle = NSAttributedString(
+                string: " \(downloading ? "準備中" : "文字起こし") \(Int(progress * 100))%", attributes: [.font: font])
+        case .done:
+            button.image = nil
+            let text = NSMutableAttributedString(string: "✓ ", attributes: [.foregroundColor: NSColor.systemGreen, .font: font])
+            text.append(NSAttributedString(string: "文字起こし完了", attributes: [.font: font]))
+            button.attributedTitle = text
+        case .failed:
+            button.image = nil
+            let text = NSMutableAttributedString(string: "⚠ ", attributes: [.foregroundColor: NSColor.systemOrange, .font: font])
+            text.append(NSAttributedString(string: "文字起こし失敗", attributes: [.font: font]))
+            button.attributedTitle = text
+        }
+    }
+
+    private var infoItem: NSMenuItem?
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector?) {
+            let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            menuItem.target = self
+            menu.addItem(menuItem)
+        }
+        switch state {
+        case .hidden:
+            break
+        case .working:
+            let info = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+            infoItem = info
+            updateWorkingMenu()
+            add("中止", #selector(cancelClicked))
+        case .done(let url):
+            let info = NSMenuItem(title: url.lastPathComponent, action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+            add("開く", #selector(openClicked))
+            add("Finder で表示", #selector(revealClicked))
+        case .failed(let message):
+            let info = NSMenuItem(title: message, action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+        }
+        menu.addItem(.separator())
+        add("Rokuga を表示", #selector(showClicked))
+        if case .working = state {} else { add("閉じる", #selector(dismissClicked)) }
+        return menu
+    }
+
+    private func updateWorkingMenu() {
+        guard case .working(_, let file, let downloading, let waiting) = state else { return }
+        infoItem?.title = (downloading ? "モデルをダウンロード中(初回のみ): " : "文字起こし中: ") + file
+            + (waiting > 0 ? "(ほか \(waiting) 件待ち)" : "")
+    }
+
+    @objc private func cancelClicked() { onCancel?() }
+    @objc private func dismissClicked() { onDismiss?() }
+
+    @objc private func openClicked() {
+        if case .done(let url) = state { NSWorkspace.shared.open(url) }
+        onDismiss?()
+    }
+
+    @objc private func revealClicked() {
+        if case .done(let url) = state { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        onDismiss?()
+    }
+
+    @objc private func showClicked() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first { $0.identifier?.rawValue == "main" }?.makeKeyAndOrderFront(nil)
+    }
 }

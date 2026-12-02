@@ -215,8 +215,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let path = response.notification.request.content.userInfo["file"] as? String {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        let info = response.notification.request.content.userInfo
+        if let path = info["file"] as? String {
+            let url = URL(fileURLWithPath: path)
+            if info["reveal"] as? Bool == true {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } else {
+                NSWorkspace.shared.open(url)
+            }
         }
         completionHandler()
     }
