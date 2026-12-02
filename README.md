@@ -47,7 +47,7 @@
 - スピーカーで聞きながら録ると、マイクが相手の声も拾います。相手の発言と同じ時間帯・同じ内容の「自分」の行は、拾い込みとみなして取り除きます
 - 文字起こし中は画面下に進み具合が出ます。複数の動画は順番に処理し、「中止」で止められます。終わると通知が出て、クリックすると .txt が開きます
 - 言語は 日本語 / 英語 / 自動判定 から選べます
-- 必要なもの: `brew install ffmpeg whisper-cpp`、モデル `~/.cache/whisper-cpp/ggml-large-v3-turbo.bin`(任意で VAD モデル `~/.cache/whisper-cpp/ggml-silero-v5.1.2.bin`。無音部分での誤認識が減ります)。Kikitori と同じものを使います
+- 準備はいりません。初めて文字起こしするときに、文字起こし用のモデル(約1.6GB)をダウンロードするか確認が出ます(`~/.cache/whisper-cpp/` に保存。Kikitori と同じ場所なので、すでにあればそのまま使います)。文字起こしには、アプリに同梱した whisper.cpp を使います
 
 ## Zoom などの会議を録るとき
 
@@ -82,7 +82,7 @@
 ./build.sh install  # ~/Applications にインストールして起動
 ```
 
-必要なもの: macOS 14.2 以降、Xcode Command Line Tools
+必要なもの: macOS 14.2 以降、Xcode Command Line Tools、cmake(`brew install cmake`。同梱する whisper.cpp のビルドに使います。初回のビルドは数分かかります)
 
 キーチェーンに自己署名の証明書「Rokuga Local Signing」があれば、それで署名します。この場合、再ビルドしても macOS の権限許可が消えません(ない場合はアドホック署名になり、再ビルドのたびに許可し直しが必要です)。
 
@@ -111,5 +111,5 @@ open -W -n $R --stdout /tmp/out.txt --args --transcribe <動画>
 - マイク: AVAudioEngine の入力。入力デバイスが変わったら取り直す
 - 音声のミックス (AudioMixer): アプリの音とマイクの音を 48kHz ステレオに変換し、それぞれのホスト時刻の位置に並べて足し合わせる。各音源の到着遅れを吸収するため、0.4秒遅れで書き出す
 - 映像と音声はどちらもホスト時刻のタイムスタンプで AVAssetWriter に書き込む。音のタイミングは ScreenCaptureKit の音声キャプチャと ±1ms で一致することを確認済み
-- 文字起こし (Transcriber): ffmpeg で 16kHz モノラルの wav を取り出し、whisper-cli (large-v3-turbo + silero VAD) で SRT にする。動画の説明メタデータに `Rokuga tracks: mix,app,mic` があり音声トラックが3本以上あれば、2本目(相手)と3本目(自分)を別々に文字起こしして時刻順に並べる
+- 文字起こし (Transcriber): AVAssetReader で音声を読み、AVAudioConverter (最高品質) で 16kHz モノラルの wav にして、アプリに同梱した whisper-cli (large-v3-turbo + silero VAD) で SRT にする。モデルがなければ初回に ModelDownloader がダウンロードする。動画の説明メタデータに `Rokuga tracks: mix,app,mic` があり音声トラックが3本以上あれば、2本目(相手)と3本目(自分)を別々に文字起こしして時刻順に並べる
 - ウィンドウ追従: 1秒ごとに録画中のウィンドウが残っているか確認し、消えていたら新しい SCStream を作って同じファイルに書き続ける

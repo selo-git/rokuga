@@ -195,7 +195,8 @@ struct ContentView: View {
         if let video = model.transcribing {
             HStack(spacing: 10) {
                 ProgressView(value: model.transcriptionProgress).frame(width: 120)
-                Text("文字起こし中 \(Int(model.transcriptionProgress * 100))%: \(video.lastPathComponent)"
+                Text((model.downloadingModel ? "文字起こしの準備中(モデルをダウンロード中・初回のみ) " : "文字起こし中 ")
+                     + "\(Int(model.transcriptionProgress * 100))%: \(video.lastPathComponent)"
                      + (model.transcriptionQueue.isEmpty ? "" : "(ほか \(model.transcriptionQueue.count) 件待ち)"))
                     .font(.callout)
                     .lineLimit(1)

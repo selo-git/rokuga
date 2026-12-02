@@ -10,7 +10,7 @@ enum TranscriptionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .toolNotFound(let name):
-            return "\(name) が見つかりません。ターミナルで `brew install \(name == "whisper-cli" ? "whisper-cpp" : name)` を実行してインストールしてください。"
+            return "\(name) が見つかりません。Rokuga を入れ直してください。"
         case .modelNotFound(let path):
             return "文字起こしのモデルが見つかりません: \(path)"
         case .toolFailed(let name, let status, let output):
@@ -49,8 +49,7 @@ enum Transcriber {
     ///   - progress: 0〜1。バックグラウンドスレッドから呼ばれる
     /// - Returns: 作った .txt
     static func transcribe(video: URL, language: String, progress: ((Double) -> Void)? = nil) async throws -> URL {
-        guard let ffmpeg = Shell.find("ffmpeg") else { throw TranscriptionError.toolNotFound("ffmpeg") }
-        guard let whisper = Shell.find("whisper-cli") else { throw TranscriptionError.toolNotFound("whisper-cli") }
+        guard let whisper = whisperPath else { throw TranscriptionError.toolNotFound("whisper-cli") }
         guard FileManager.default.fileExists(atPath: modelPath) else { throw TranscriptionError.modelNotFound(modelPath) }
 
         let asset = AVURLAsset(url: video)
@@ -65,12 +64,9 @@ enum Transcriber {
 
         // 1. 文字起こし用に 16kHz モノラルの wav を取り出す (自分・相手があるときは別々に)
         let parts: [(speaker: String?, track: Int)] = hasSpeakers ? [("相手", 1), ("自分", 2)] : [(nil, 0)]
-        var args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", video.path]
         for (i, part) in parts.enumerated() {
-            args += ["-map", "0:a:\(part.track)", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                     work.appendingPathComponent("\(i).wav").path]
+            try await extractWAV(asset: asset, track: audioTracks[part.track], to: work.appendingPathComponent("\(i).wav"))
         }
-        _ = try await Shell.run(ffmpeg, args)
 
         // 2. whisper-cli で文字起こし
         var segments: [Segment] = []
@@ -114,6 +110,107 @@ enum Transcriber {
         let body = lines.isEmpty ? "(音声が検出されませんでした)" : lines.joined(separator: "\n")
         try (header.joined(separator: "\n") + "\n\n" + body + "\n").write(to: txtURL, atomically: true, encoding: .utf8)
         return txtURL
+    }
+
+    /// アプリに同梱した whisper-cli。なければ Homebrew のもの (swift run で動かしたとき用)
+    static var whisperPath: String? {
+        if let bundled = Bundle.main.path(forAuxiliaryExecutable: "whisper-cli"),
+           FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        return Shell.find("whisper-cli")
+    }
+
+    /// 音声トラックを 16kHz モノラル 16bit の wav に書き出す (whisper の入力形式)。
+    /// AVAssetReader の変換は音質が落ちて認識精度が下がるので、元の形式のまま読み、AVAudioConverter (最高品質) で変換する
+    static func extractWAV(asset: AVURLAsset, track: AVAssetTrack, to url: URL) async throws {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? TranscriptionError.noAudio }
+
+        let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.write(contentsOf: wavHeader(dataSize: 0))
+        var dataSize = 0
+
+        var converter: AVAudioConverter?
+        var pending: AVAudioPCMBuffer?  // 変換器に渡す次の入力
+        var inputDone = false
+
+        func nextInput() throws -> AVAudioPCMBuffer? {
+            while let sample = output.copyNextSampleBuffer() {
+                try Task.checkCancellation()
+                guard let desc = CMSampleBufferGetFormatDescription(sample),
+                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) else { continue }
+                var streamDesc = asbd.pointee
+                guard let format = AVAudioFormat(streamDescription: &streamDesc) else { continue }
+                let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))
+                guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { continue }
+                buffer.frameLength = frames
+                let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+                    sample, at: 0, frameCount: Int32(frames), into: buffer.mutableAudioBufferList)
+                guard status == noErr else { continue }
+                return buffer
+            }
+            if reader.status == .failed { throw reader.error ?? TranscriptionError.noAudio }
+            return nil
+        }
+
+        pending = try nextInput()
+        guard let first = pending else { return }
+        converter = AVAudioConverter(from: first.format, to: outFormat)
+        guard let converter else { throw TranscriptionError.noAudio }
+        converter.downmix = true
+        converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+        converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+
+        let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 16000)!
+        var readError: Error?
+        while true {
+            try Task.checkCancellation()
+            var error: NSError?
+            let status = converter.convert(to: outBuffer, error: &error) { _, inputStatus in
+                if pending == nil, !inputDone {
+                    do { pending = try nextInput() } catch { readError = error }
+                    if pending == nil { inputDone = true }
+                }
+                if let buffer = pending {
+                    pending = nil
+                    inputStatus.pointee = .haveData
+                    return buffer
+                }
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if let readError { throw readError }
+            if status == .error { throw error ?? TranscriptionError.noAudio }
+            if outBuffer.frameLength > 0 {
+                let bytes = Int(outBuffer.frameLength) * 2
+                try file.write(contentsOf: Data(bytes: outBuffer.int16ChannelData![0], count: bytes))
+                dataSize += bytes
+            }
+            if status == .endOfStream { break }
+        }
+        try file.seek(toOffset: 0)
+        try file.write(contentsOf: wavHeader(dataSize: dataSize))
+    }
+
+    private static func wavHeader(dataSize: Int) -> Data {
+        var d = Data()
+        func u32(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: Int) { withUnsafeBytes(of: UInt16(v).littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + dataSize)
+        d.append(contentsOf: Array("WAVEfmt ".utf8)); u32(16)
+        u16(1); u16(1); u32(16000); u32(16000 * 2); u16(2); u16(16)
+        d.append(contentsOf: Array("data".utf8)); u32(dataSize)
+        return d
     }
 
     /// 書き出し方によって形式 (QuickTime / iTunes など) が変わるので、すべてのメタデータから目印を探す

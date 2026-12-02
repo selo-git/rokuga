@@ -76,6 +76,8 @@ final class AppModel: ObservableObject {
     @Published var transcriptionQueue: [URL] = []
     @Published var lastTranscript: URL?
     @Published var transcriptionError: String?
+    /// 文字起こし用のモデルをダウンロード中 (初回のみ)
+    @Published var downloadingModel = false
     private var transcriptionTask: Task<Void, Never>?
 
     let saveFolder = FileManager.default.homeDirectoryForCurrentUser
@@ -366,6 +368,19 @@ final class AppModel: ObservableObject {
         let language = self.language
         transcriptionTask = Task {
             do {
+                if !ModelDownloader.isReady {
+                    guard confirmModelDownload() else {
+                        transcriptionQueue.removeAll()
+                        transcribing = nil
+                        return
+                    }
+                    downloadingModel = true
+                    defer { downloadingModel = false }
+                    try await ModelDownloader.downloadMissing { progress in
+                        Task { @MainActor in self.transcriptionProgress = progress }
+                    }
+                    transcriptionProgress = 0
+                }
                 let text = try await Transcriber.transcribe(video: video, language: language) { progress in
                     Task { @MainActor in self.transcriptionProgress = progress }
                 }
@@ -379,6 +394,17 @@ final class AppModel: ObservableObject {
             transcribing = nil
             startNextTranscription()
         }
+    }
+
+    /// 初めて文字起こしするときだけ、モデルのダウンロードを確認する
+    private func confirmModelDownload() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "文字起こしの準備"
+        alert.informativeText = "初めて文字起こしするときは、文字起こし用のモデル(約1.6GB)をダウンロードします。ダウンロードは1回だけです。文字起こしはすべてこの Mac の中で行い、音声を外部に送ることはありません。"
+        alert.addButton(withTitle: "ダウンロード")
+        alert.addButton(withTitle: "キャンセル")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// 完了通知。クリックするとできたファイルを開く (AppDelegate で処理)

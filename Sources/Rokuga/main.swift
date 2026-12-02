@@ -72,6 +72,9 @@ if arguments.count >= 2, arguments[1] == "--list" || arguments[1] == "--record" 
 if arguments.count >= 3, arguments[1] == "--transcribe" {
     Task {
         do {
+            if !ModelDownloader.isReady {
+                try await ModelDownloader.downloadMissing { p in print(String(format: "download %.0f%%", p * 100)) }
+            }
             let url = try await Transcriber.transcribe(video: URL(fileURLWithPath: arguments[2]), language: "ja") { p in
                 print(String(format: "progress %.0f%%", p * 100))
             }
